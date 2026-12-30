@@ -158,6 +158,21 @@ detect_gpus() {
   case "$gpu_lc" in *intel*) HAVE_INTEL=1 ;; esac
 }
 
+# Apple hardware (MacBookPro9,1 / 10,1 and friends) gets modules/hardware/
+# macbook.nix: b43 Wi-Fi firmware, applesmc/hid_apple/bcm5974, SMC fan
+# control, deep suspend, and the systemd-boot fallback instead of efibootmgr.
+IS_APPLE=0
+APPLE_MODEL="unknown"
+detect_apple() {
+  local vendor product
+  vendor="$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null || true)"
+  product="$(cat /sys/class/dmi/id/product_name 2>/dev/null || true)"
+  APPLE_MODEL="${product:-unknown}"
+  case "$vendor $product" in
+    *Apple*|*MacBook*|*Macmini*|*iMac*|*MacPro*) IS_APPLE=1 ;;
+  esac
+}
+
 module_description() {
   sed -n 's/^# description: //p' "$1" | head -n 1
 }
@@ -213,9 +228,17 @@ done
 command -v mkpasswd >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 \
   || die "need mkpasswd (whois) or openssl for password hashing; rebuild the ISO from ~/iso"
 
+detect_apple
+if [ "$IS_APPLE" -eq 1 ]; then
+  info "detected Apple hardware: $APPLE_MODEL"
+fi
+
 info "checking network (needed to clone the flake and dotfiles)..."
 if ! getent hosts github.com >/dev/null 2>&1; then
   warn "cannot resolve github.com; use nmcli to join Wi-Fi if the clone fails"
+  if [ "$IS_APPLE" -eq 1 ]; then
+    warn "MacBook Wi-Fi uses b43: allow ~10s after boot for firmware load, then nmcli device wifi list / nmcli device wifi connect <ssid> password <pw>"
+  fi
 fi
 
 # ---------- system information ----------
@@ -379,6 +402,9 @@ printf '  form:     %s\n' "$FORM"
 printf '  disk:     %s\n' "$DISK"
 printf '  cpu:      %s\n' "$CPU_VENDOR"
 printf '  gpus:     nvidia=%s amd=%s intel=%s\n' "$HAVE_NVIDIA" "$HAVE_AMD" "$HAVE_INTEL"
+if [ "$IS_APPLE" -eq 1 ]; then
+  printf '  apple:    %s\n' "$APPLE_MODEL"
+fi
 printf '  timezone: %s\n' "$TIMEZONE"
 printf '  keyboard: %s\n' "$KEYBOARD"
 printf '  deploy:   %s\n' "$([ "$DEPLOY_ENABLE" -eq 1 ] && printf '%s@%s' "$DEPLOY_USER" "$DEPLOY_HOST" || printf 'no')"
@@ -452,10 +478,18 @@ case "$CPU_VENDOR" in
   amd) HARDWARE_MODULES+=("cpu-amd") ;;
   both) HARDWARE_MODULES+=("cpu-intel" "cpu-amd") ;;
 esac
-(( HAVE_NVIDIA )) && HARDWARE_MODULES+=("gpu-nvidia")
+# Apple dual-GPU Macs drive the panel from Intel and their Kepler dGPU
+# (mid-2012 GT 650M) is unsupported by the open NVIDIA module; macbook.nix
+# blacklists nouveau/nvidia instead of pulling in gpu-nvidia.
+if (( HAVE_NVIDIA )) && [ "$IS_APPLE" -eq 1 ] && (( HAVE_INTEL )); then
+  warn "Apple dual-GPU machine: skipping gpu-nvidia, using Intel graphics only"
+elif (( HAVE_NVIDIA )); then
+  HARDWARE_MODULES+=("gpu-nvidia")
+fi
 (( HAVE_AMD )) && HARDWARE_MODULES+=("gpu-amd")
 (( HAVE_INTEL )) && HARDWARE_MODULES+=("gpu-intel")
 (( IS_LAPTOP )) && HARDWARE_MODULES+=("laptop")
+(( IS_APPLE )) && HARDWARE_MODULES+=("macbook")
 
 info "writing hosts/$HOSTNAME..."
 cat > "hosts/$HOSTNAME/default.nix" <<'EOF'
